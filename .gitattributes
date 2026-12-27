@@ -1,0 +1,3 @@
+# Unified diffs include a space before every unchanged line, even blank ones.
+opnsense/*.patch -whitespace
+opnsense/patch-main.c -whitespace
