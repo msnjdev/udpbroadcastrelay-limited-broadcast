@@ -1,5 +1,5 @@
 .\"                                      Hey, EMACS: -*- nroff -*-
-.TH UDP-BROADCAST-RELAY 8 "January 13, 2022"
+.TH UDP-BROADCAST-RELAY 8 "December 27, 2026"
 .\" Please adjust this date whenever revising the manpage.
 .\"
 .\" Some roff macros, for reference:
@@ -16,7 +16,7 @@
 udp-broadcast-relay \- Relays UDP-Broadcasts to other local networks
 .SH SYNOPSIS
 .B udp-broadcast-relay
-[-f] [-d] [-u USER] id port eth0 eth1 ...
+[\-f] [\-d] [\-u USER] [\-s IP] [\-\-preserve\-limited\-broadcast] id port eth0 eth1 ...
 .SH DESCRIPTION
 This manual page documents briefly the
 .B udp-broadcast-relay
@@ -33,8 +33,19 @@ Enable debugging
 .B \-u USER
 Drop privileges to user USER after initialization
 .TP
+.B \-s IP
+Override the original IPv4 source address.
+.TP
+.B \-\-preserve\-limited\-broadcast
+Keep 255.255.255.255 as the destination of limited broadcasts sent on
+the other configured interfaces. By default, the relay uses the outgoing
+interface's broadcast address. Requires broadcast-capable interfaces.
+.TP
+.B \-h, \-\-help
+Show usage and exit.
+.TP
 .B id
-Number that has to be uniq in each network
+Unique instance number between 1 and 99.
 .TP
 .B port
 Port to forward.

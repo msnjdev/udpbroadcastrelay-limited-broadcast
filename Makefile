@@ -1,4 +1,4 @@
-udp-broadcast-relay: main.c
+udp-broadcast-relay: main.c limited_broadcast.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wall main.c -o udp-broadcast-relay
 
 .PHONY: all

@@ -54,6 +54,8 @@ http://www.netfor2.com/ip.htm
 #include <stdlib.h>
 #include <unistd.h>
 #include <pwd.h>
+#include <getopt.h>
+#include "limited_broadcast.h"
 
 /* list of addresses and interface numbers on local machine */
 static struct {
@@ -86,9 +88,23 @@ static int get_uid_from_username(const char *username, uid_t *uid) {
 	return 0;
 }
 
+static void usage(FILE *out, const char *name) {
+	fprintf(out, "usage: %s [-d] [-f] [-u USER] [-s IP] [--preserve-limited-broadcast]\n"
+		"       id udp-port dev1 dev2 ...\n\n"
+		"Relay UDP broadcasts to the other interfaces. Use a unique ID (1-99).\n"
+		"    -d       Enable debugging\n"
+		"    -f       Fork to background\n"
+		"    -u USER  Drop privileges after initialization\n"
+		"    -s IP    Override the original sender's address\n"
+		"    --preserve-limited-broadcast\n"
+		"             Keep 255.255.255.255 as the destination for limited broadcasts\n"
+		"             (default: use each outgoing interface's broadcast address)\n"
+		"    -h, --help  Show this help\n", name);
+}
+
 int main(int argc, char **argv) {
 	/* Debugging, forking, other settings */
-	int debug, forking;
+	int debug = 0, forking = 0, preserve_limited = 0;
 
 	/* Drop privileges.
 	 * -1 means do not drop */
@@ -112,8 +128,8 @@ int main(int argc, char **argv) {
 	/* Spoofing source address of outgoing packets */
 	in_addr_t spoof_addr = 0;
 
-	/* Incoming message read via rcvsmsg */
-	struct msghdr rcv_msg;
+	/* Incoming message read via recvmsg */
+	struct msghdr rcv_msg = {0};
 	struct iovec iov;
 	u_char pkt_infos[16384];
 
@@ -122,85 +138,58 @@ int main(int argc, char **argv) {
 
 	struct cmsghdr *cmsg;
 	int *ttlptr = NULL;
-	int rcv_ifindex = 0;
 
 	iov.iov_base = gram + HEADER_LEN;
 	iov.iov_len = 4006 - HEADER_LEN - 1;
 
 	rcv_msg.msg_name = &rcv_addr;
-	rcv_msg.msg_namelen = sizeof(rcv_addr);
 	rcv_msg.msg_iov = &iov;
 	rcv_msg.msg_iovlen = 1;
 	rcv_msg.msg_control = pkt_infos;
-	rcv_msg.msg_controllen = sizeof(pkt_infos);
 
-	/* parsing the args */
-	if (argc < 5) {
-		fprintf(stderr, "usage: %s [-d] [-f] [-u USER] [-s IP] id udp-port dev1 dev2 ...\n\n", *argv);
-		fprintf(stderr, "This program listens for broadcast packets on the specified UDP port\n"
-			"and then forwards them to each other given interface. Packets are sent\n"
-			"such that they appear to have come from the original broadcaster address or\n"
-			"from the spoofing IP in case -s is used. When using multiple instances\n"
-			"for the same port on the same network, they must have a different id (1-99).\n\n"
-			"    -d      enables debugging\n"
-			"    -f      forces forking to background\n"
-			"    -u USER Optionally drop privileges to a specific user after initializing\n"
-			"    -s IP   sets the source IP of forwarded packets; otherwise the\n"
-			"            original senders address is used\n\n");
-		exit(1);
+	const struct option options[] = {
+		{"preserve-limited-broadcast", no_argument, &preserve_limited, 1},
+		{"help", no_argument, NULL, 'h'},
+		{NULL, 0, NULL, 0}
 	};
-	
-	if ((debug = (strcmp(argv[1], "-d") == 0))) {
-		argc--;
-		argv++;
-		DPRINT("Debugging Mode enabled\n");
-	};
-	
-	if ((forking = (strcmp(argv[1], "-f") == 0))) {
-		argc--;
-		argv++;
-		DPRINT("Forking Mode enabled (while debugging? useless..)\n");
-	};
-
-	if (strcmp(argv[1], "-u") == 0) {
-		if (argc < 3) {
-			fprintf(stderr, "Missing argument for -u\n");
-			exit(1);
+	int opt;
+	while ((opt = getopt_long(argc, argv, "dfhu:s:", options, NULL)) != -1) {
+		switch (opt) {
+		case 0:
+			break;
+		case 'd':
+			debug = 1;
+			break;
+		case 'f':
+			forking = 1;
+			break;
+		case 'u':
+			if (get_uid_from_username(optarg, &drop_to_uid) != 0) {
+				fprintf(stderr, "Failed to resolve user %s to a valid UID.\n", optarg);
+				return 1;
+			}
+			break;
+		case 's':
+			spoof_addr = inet_addr(optarg);
+			if (spoof_addr == INADDR_NONE) {
+				fprintf(stderr, "invalid IP address: %s\n", optarg);
+				return 1;
+			}
+			break;
+		default:
+			usage(opt == 'h' ? stdout : stderr, argv[0]);
+			return opt == 'h' ? 0 : 1;
 		}
-
-		DPRINT("Trying to lookup UID for user %s...\n", argv[2]);
-
-		if (get_uid_from_username(argv[2], &drop_to_uid) != 0) {
-			fprintf(stderr, "Failed to resolve user %s to a valid UID.\n", argv[2]);
-			exit(1);
-		}
-
-		DPRINT("Dropping privileges after opening sockets to uid %d\n", drop_to_uid);
-		argc -= 2;
-		argv += 2;
 	}
 
-	if (strcmp(argv[1], "-s") == 0) {
-		/* INADDR_NONE is a valid IP address (-1 = 255.255.255.255),
-		 * so inet_pton() would be a better choice. But in this case it
-		 * does not matter. */
-		spoof_addr = inet_addr(argv[2]);
-		if (spoof_addr == INADDR_NONE) {
-			fprintf(stderr, "invalid IP address: %s\n", argv[2]);
-			exit(1);
-		}
-		DPRINT("Outgoing source IP set to %s\n", argv[2]);
-		argc -= 2;
-		argv += 2;
-	};
-
-	if ((id = atoi(argv[1])) == 0) {
+	if (argc - optind < 4 || argc - optind > MAXIFS + 2) {
+		usage(stderr, argv[0]);
+		return 1;
+	}
+	if ((id = atoi(argv[optind++])) == 0) {
 		fprintf(stderr, "ID argument not valid\n");
 		exit(1);
 	}
-	argc--;
-	argv++;
-
 	if (id < 1 || id > 99) {
 		fprintf(stderr, "ID argument %i not between 1 and 99\n",id);
 		exit(1);
@@ -212,12 +201,10 @@ int main(int argc, char **argv) {
 	 * which is not used with broadcast packets. Beware when using this with
 	 * non-broadcast-packets */
 	
-	if ((port = atoi(argv[1])) == 0) {
+	if ((port = atoi(argv[optind++])) == 0) {
 		fprintf(stderr, "Port argument not valid\n");
 		exit(1);
 	}
-	argc--;
-	argv++;
 
 	DPRINT("ID: %i (ttl: %i), Port %i\n", id, ttl, port);
 
@@ -229,10 +216,16 @@ int main(int argc, char **argv) {
 	};
 
 	/* For each interface on the command line */
-	for (maxifs = 0; argc > 1; argc--, argv++) {
-		int ioctl_request; 
+	maxifs = 0;
+	for (int i = optind; i < argc; i++) {
+		const char *name = argv[i];
+		int ioctl_request;
 
-		strncpy(reqbuf.ifr_name, argv[1], IFNAMSIZ);
+		if (strlen(name) >= IFNAMSIZ) {
+			fprintf(stderr, "Interface name too long: %s\n", name);
+			return 1;
+		}
+		strcpy(reqbuf.ifr_name, name);
 
 		/* Request index for this interface */
 		if (ioctl(fd, SIOCGIFINDEX, &reqbuf) < 0) {
@@ -253,6 +246,11 @@ int main(int argc, char **argv) {
 		if ((reqbuf.ifr_flags & IFF_UP) == 0 ||
 			(reqbuf.ifr_flags & IFF_LOOPBACK)) {
 			continue;
+		}
+
+		if (preserve_limited && !(reqbuf.ifr_flags & IFF_BROADCAST)) {
+			fprintf(stderr, "%s does not support broadcasts\n", name);
+			return 1;
 		}
 
 		/* find the address type we need */
@@ -290,8 +288,8 @@ int main(int argc, char **argv) {
 		};
 
 		/* bind socket to dedicated NIC (override routing table) */
-		if (setsockopt(ifs[maxifs].raw_socket, SOL_SOCKET, SO_BINDTODEVICE, argv[1], strlen(argv[1]) + 1) < 0) {
-			perror("setsockopt IP_HDRINCL");
+		if (setsockopt(ifs[maxifs].raw_socket, SOL_SOCKET, SO_BINDTODEVICE, name, strlen(name) + 1) < 0) {
+			perror("setsockopt SO_BINDTODEVICE");
 			exit(1);
 		};
 
@@ -375,6 +373,10 @@ int main(int argc, char **argv) {
 
 	for (;;) { /* endless loop */
 		/* Receive a broadcast packet */
+		int rcv_ifindex = 0;
+		int limited = 0;
+		rcv_msg.msg_controllen = sizeof(pkt_infos);
+		rcv_msg.msg_namelen = sizeof(rcv_addr);
 		len = recvmsg(rcv, &rcv_msg, 0);
 		if (len <= 0) {
 			/* ignore broken packets */
@@ -385,13 +387,27 @@ int main(int argc, char **argv) {
 		ttlptr = NULL;
 		if (rcv_msg.msg_controllen > 0) {
 			for (cmsg = CMSG_FIRSTHDR(&rcv_msg); cmsg; cmsg = CMSG_NXTHDR(&rcv_msg, cmsg)) {
+				if (cmsg->cmsg_level != IPPROTO_IP)
+					continue;
 				if (cmsg->cmsg_type == IP_TTL) {
 					ttlptr = (int *) CMSG_DATA(cmsg);
 				}
 				if (cmsg->cmsg_type == IP_PKTINFO) {
-					rcv_ifindex = ((struct in_pktinfo *) CMSG_DATA(cmsg))->ipi_ifindex;
+					struct in_pktinfo *info = (struct in_pktinfo *) CMSG_DATA(cmsg);
+					rcv_ifindex = info->ipi_ifindex;
+					limited = preserve_limited && info->ipi_addr.s_addr == INADDR_BROADCAST;
 				}
 			}
+		}
+
+		if (!rcv_ifindex || (rcv_msg.msg_flags & MSG_CTRUNC))
+			continue;
+		if (limited) {
+			/* Do not import all-ones traffic from an unconfigured network. */
+			for (x = 0; x <= maxifs && ifs[x].ifindex != rcv_ifindex; x++)
+				;
+			if (x > maxifs || (rcv_msg.msg_flags & MSG_TRUNC))
+				continue;
 		}
 
 		if (ttlptr == NULL) {
@@ -430,17 +446,22 @@ int main(int argc, char **argv) {
 			}
 
 			/* Set destination addr ip - port is set already */
-			bcopy(&(ifs[x].dstaddr.sin_addr.s_addr), (gram + 16), 4);
+			struct sockaddr_in dst = ifs[x].dstaddr;
+			if (limited)
+				dst.sin_addr.s_addr = INADDR_BROADCAST;
+			memcpy(gram + 16, &dst.sin_addr, 4);
 
 			DPRINT("Sent to %s:%d on interface %i\n",
-				inet_ntoa(ifs[x].dstaddr.sin_addr), /* dst ip */
+				inet_ntoa(dst.sin_addr), /* dst ip */
 				ntohs(*(u_short*) (gram + 22)), /* dst port */
 				ifs[x].ifindex); /* interface number */
 				
 			/* Send the packet */
-			if (sendto(ifs[x].raw_socket, &gram, 28 + len, 0,
-					(struct sockaddr*)&ifs[x].dstaddr,
-					sizeof(struct sockaddr)) < 0) {
+			if (limited) {
+				if (send_limited_broadcast(ifs[x].raw_socket, gram, HEADER_LEN + len) < 0)
+					perror("send limited broadcast");
+			} else if (sendto(ifs[x].raw_socket, gram, HEADER_LEN + len, 0,
+					(struct sockaddr *)&dst, sizeof(dst)) < 0) {
 				perror("sendto");
 			}
 		}
