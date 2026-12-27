@@ -1,1 +1,4 @@
 /udp-broadcast-relay
+/dist/
+.DS_Store
+/source/
